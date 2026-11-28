@@ -262,9 +262,13 @@ async function loadFitsPreview(){
   const pixelY=Number(response.headers.get("x-spherex-query-pixel-y"));
   const width=Number(response.headers.get("x-spherex-image-width"));
   const height=Number(response.headers.get("x-spherex-image-height"));
-  const hasWcsPixel=[pixelX,pixelY,width,height].every(Number.isFinite)&&width>0&&height>0&&pixelX>=0&&pixelY>=0&&pixelX<width&&pixelY<height;
+  const hasWcsPixel=[pixelX,pixelY,width,height].every(Number.isFinite)&&width>0&&height>0&&width===Math.floor(width)&&height===Math.floor(height)&&pixelX>=0&&pixelY>=0&&pixelX<width&&pixelY<height;
   const marker=$("fits-preview-reticle");
+  const previewFrame=$("fits-preview-frame");
   if(hasWcsPixel){
+   // Match the wrapper to the PNG dimensions so object-fit:contain cannot letterbox
+   // the image while the reticle is positioned against the wrapper.
+   previewFrame.style.aspectRatio=width+"/"+height;
    marker.style.left=((pixelX+0.5)/width*100)+"%";
    marker.style.top=((pixelY+0.5)/height*100)+"%";
    marker.classList.add("is-visible");
