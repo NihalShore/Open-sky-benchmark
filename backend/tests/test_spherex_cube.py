@@ -185,3 +185,23 @@ def test_render_preview_keeps_uncovered_pixels_transparent():
         rgba = image.convert("RGBA")
         assert rgba.getpixel((0, 0))[3] == 0
         assert rgba.getpixel((1, 0))[3] == 255
+
+def test_query_pixel_mapping_matches_png_pixel_coordinates_for_off_center_target():
+    from PIL import Image
+
+    payload = make_cube_fixture()
+    with fits.open(BytesIO(payload)) as hdus:
+        celestial_wcs = WCS(hdus["IMAGE"].header, fobj=hdus).celestial
+        target = celestial_wcs.pixel_to_world(1.25, 6.2)
+        ra_deg = float(target.ra.deg)
+        dec_deg = float(target.dec.deg)
+
+    metadata, plane = inspect_cube(payload, channel_index=0, ra_deg=ra_deg, dec_deg=dec_deg)
+    assert metadata["query_pixel_status"] == "available"
+    assert metadata["query_pixel"]["x"] == pytest.approx(1.25, abs=1e-5)
+    assert metadata["query_pixel"]["y"] == pytest.approx(6.2, abs=1e-5)
+
+    png = render_preview_png(plane)
+    with Image.open(BytesIO(png)) as image:
+        assert image.size == (plane.shape[1], plane.shape[0])
+        assert image.size == (8, 8)
