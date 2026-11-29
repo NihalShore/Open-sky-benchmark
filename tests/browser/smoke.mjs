@@ -12,7 +12,7 @@ try {
   for (const mode of ["Swipe", "Side by side", "Difference"]) {
     await page.getByRole("button", { name: new RegExp(mode, "i") }).click();
   }
-  await page.getByRole("button", { name: /blink/i }).click();
+  await page.locator(".mode-button[data-mode=blink]").click();
   if (errors.length) throw new Error("Browser errors: " + errors.join("; "));
   console.log("Browser smoke checks passed: page loads, viewer controls exist, mode switching works.");
 } finally {
