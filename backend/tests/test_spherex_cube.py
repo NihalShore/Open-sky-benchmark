@@ -275,3 +275,22 @@ def test_inspect_script_supports_direct_execution_and_swapped_spectral_axis():
     image_entry = next(h for h in report["hdus"] if h["name"] == "IMAGE")
     assert image_entry["celestial_wcs"]["available"] is True
     assert image_entry["celestial_wcs"]["pixel_to_sky"]["center"]["ra_deg"] == pytest.approx(127.6, abs=0.05)
+
+
+def test_stream_rejects_oversized_content_length_before_reading(monkeypatch):
+    monkeypatch.setattr(spherex_cube, "MAX_FITS_BYTES", 10)
+
+    class FakeResponse:
+        headers = {"Content-Length": "11"}
+
+        def iter_content(self, chunk_size):
+            raise AssertionError("The response body must not be read")
+
+    with pytest.raises(CubeUpstreamError, match="download limit"):
+        spherex_cube._stream_response_to_sink(FakeResponse(), BytesIO())
+
+
+def test_compressed_image_hdu_is_rejected_before_full_decompression():
+    compressed = fits.CompImageHDU(data=np.ones((102, 8, 8), dtype=np.float32))
+    with pytest.raises(CubeUpstreamError, match="Compressed FITS image HDUs"):
+        spherex_cube._extract_channel_slice(compressed, spectral_axis=0, channel_index=0)
