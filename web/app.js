@@ -246,6 +246,8 @@ async function loadFitsPreview(){
   image.src=url;
   image.alt="Display-only grayscale preview from SPHEREx DR1 FITS channel "+(channel+1);
   $("fits-preview-frame").hidden=false;
+  await image.decode();
+  if(queryToken!==state.token||requestToken!==state.fitsRequest||channel!==Number($("channel-a").value))return;
 
   const coverageHeader=response.headers.get("x-spherex-coverage-fraction");
   const flagsHeader=response.headers.get("x-spherex-flags-nonzero-pixels");
@@ -265,9 +267,8 @@ async function loadFitsPreview(){
   const hasWcsPixel=[pixelX,pixelY,width,height].every(Number.isFinite)&&width>0&&height>0&&width===Math.floor(width)&&height===Math.floor(height)&&pixelX>=0&&pixelY>=0&&pixelX<width&&pixelY<height;
   const marker=$("fits-preview-reticle");
   const previewFrame=$("fits-preview-frame");
-  if(hasWcsPixel){
-   // Match the wrapper to the PNG dimensions so object-fit:contain cannot letterbox
-   // the image while the reticle is positioned against the wrapper.
+  if(hasWcsPixel&&image.naturalWidth===width&&image.naturalHeight===height){
+   // Overlay only when decoded PNG dimensions match the FITS WCS pixel grid.
    previewFrame.style.aspectRatio=width+"/"+height;
    marker.style.left=((pixelX+0.5)/width*100)+"%";
    marker.style.top=((pixelY+0.5)/height*100)+"%";
@@ -275,7 +276,7 @@ async function loadFitsPreview(){
    setText("fits-preview-wcs","Query position mapped using FITS celestial WCS");
   }else{
    marker.classList.remove("is-visible");
-   setText("fits-preview-wcs","FITS WCS query position unavailable or outside this image · no marker shown");
+   setText("fits-preview-wcs",hasWcsPixel?"Decoded PNG dimensions do not match FITS WCS grid · no marker shown":"FITS WCS query position unavailable or outside this image · no marker shown");
   }
   setText("fits-preview-status","Loaded from NASA/IPAC IRSA · FITS structure inspected");
   setText("prov-fits","Downloaded · FITS structure inspected");
