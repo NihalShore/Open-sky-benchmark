@@ -36,6 +36,8 @@ _DEFAULT_INSPECT_CUBE = inspect_cube
 _DEFAULT_RENDER_PREVIEW_PNG = render_preview_png
 
 _PREVIEW_CACHE_MAX = 24
+_PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_preview_cache_bytes = 0
 _preview_cache: OrderedDict[tuple[str, int], tuple[dict[str, Any], bytes]] = OrderedDict()
 _preview_cache_lock = threading.Lock()
 _cube_download_semaphore = threading.Semaphore(2)
@@ -101,11 +103,26 @@ def _get_cached_preview(key: tuple[str, int]) -> tuple[dict[str, Any], bytes] | 
 
 
 def _put_cached_preview(key: tuple[str, int], value: tuple[dict[str, Any], bytes]) -> None:
+    global _preview_cache_bytes
+    preview_bytes = len(value[1])
+    if preview_bytes > _PREVIEW_CACHE_MAX_BYTES:
+        return
+
     with _preview_cache_lock:
+        previous = _preview_cache.pop(key, None)
+        if previous is not None:
+            _preview_cache_bytes -= len(previous[1])
+
         _preview_cache[key] = value
+        _preview_cache_bytes += preview_bytes
         _preview_cache.move_to_end(key)
-        while len(_preview_cache) > _PREVIEW_CACHE_MAX:
-            _preview_cache.popitem(last=False)
+
+        while (
+            len(_preview_cache) > _PREVIEW_CACHE_MAX
+            or _preview_cache_bytes > _PREVIEW_CACHE_MAX_BYTES
+        ):
+            _, (_, evicted_png) = _preview_cache.popitem(last=False)
+            _preview_cache_bytes -= len(evicted_png)
 
 
 class SearchRequest(BaseModel):
