@@ -1,0 +1,51 @@
+name: IRSA live cube validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/scripts/validate_live_cube.py"
+      - ".github/workflows/irsa-live-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-real-dr1-cube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Query and inspect a real IRSA DR1 cube
+        working-directory: backend
+        run: |
+          set -o pipefail
+          python scripts/validate_live_cube.py | tee "$RUNNER_TEMP/irsa-live-cube-report.json"
+
+      - name: Publish live archive report
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/irsa-live-cube-report.json" ]; then
+            {
+              echo "## Live NASA/IPAC IRSA DR1 cube validation"
+              echo '```json'
+              cat "$RUNNER_TEMP/irsa-live-cube-report.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
