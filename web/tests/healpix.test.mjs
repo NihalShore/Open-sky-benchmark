@@ -29,6 +29,6 @@ test("converts ObsCore wavelength bounds from metres to micrometres",()=>{
 });
 test("frontend uses the defined DOM text helper",async()=>{
  const source=await readFile(new URL("../app.js",import.meta.url),"utf8");
- assert.doesNotMatch(source, /\\btext\\s*\\(/);
+ assert.equal(source.includes("text("),false);
  assert.match(source, /const setText=/);
 });
