@@ -1,4 +1,7 @@
+from contextlib import contextmanager
+import gzip
 from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,17 +11,31 @@ from astropy.wcs import WCS
 from app.services import spherex_cube
 from app.services.spherex_cube import (
     CubeDataError,
+    CubeUpstreamError,
+    download_cube_file,
     inspect_cube,
     render_preview_png,
     trusted_cube_url,
 )
 
 
-def make_cube_fixture() -> bytes:
-    image = np.arange(102 * 8 * 8, dtype=np.float32).reshape(102, 8, 8)
-    nhits = np.ones_like(image, dtype=np.uint16)
-    nhits[:, 0, 0] = 0
-    flags = np.zeros_like(image, dtype=np.uint16)
+def make_cube_fixture(*, swapped_axes: bool = False) -> bytes:
+    if swapped_axes:
+        image = np.zeros((8, 8, 102), dtype=np.float32)
+        image[:, :, 0] = np.arange(64, dtype=np.float32).reshape(8, 8)
+        nhits = np.ones((8, 8, 102), dtype=np.uint16)
+        nhits[0, 0, :] = 0
+        flags = np.zeros((8, 8, 102), dtype=np.uint16)
+        flags[0, 0, 0] = 7
+        flags[0, 1, 0] = 3
+    else:
+        image = np.arange(102 * 8 * 8, dtype=np.float32).reshape(102, 8, 8)
+        nhits = np.ones_like(image, dtype=np.uint16)
+        nhits[:, 0, 0] = 0
+        flags = np.zeros_like(image, dtype=np.uint16)
+        flags[0, 0, 0] = 7
+        flags[0, 1, 1] = 3
+
     channels = fits.BinTableHDU.from_columns([
         fits.Column(name="DETECTOR", format="I", array=np.ones(102, dtype=np.int16)),
         fits.Column(name="SUBCHAN", format="I", array=np.arange(1, 103, dtype=np.int16)),
@@ -31,13 +48,22 @@ def make_cube_fixture() -> bytes:
     ], name="SPECTRAL_CHANNELS")
     primary = fits.PrimaryHDU()
     primary.header["BLANKCH"] = "51,52"
+    primary.header["ZODISUB"] = True
     image_hdu = fits.ImageHDU(data=image, name="IMAGE")
-    wcs = WCS(naxis=3)
-    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN", "WAVE"]
-    wcs.wcs.cunit = ["deg", "deg", "um"]
-    wcs.wcs.crpix = [4.5, 4.5, 1.0]
-    wcs.wcs.crval = [127.6, -39.1, 0.8]
-    wcs.wcs.cdelt = [-0.01, 0.01, 0.04]
+    if swapped_axes:
+        wcs = WCS(naxis=3)
+        wcs.wcs.ctype = ["WAVE", "RA---TAN", "DEC--TAN"]
+        wcs.wcs.cunit = ["um", "deg", "deg"]
+        wcs.wcs.crpix = [1.0, 4.5, 4.5]
+        wcs.wcs.crval = [0.8, 127.6, -39.1]
+        wcs.wcs.cdelt = [0.04, -0.01, 0.01]
+    else:
+        wcs = WCS(naxis=3)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN", "WAVE"]
+        wcs.wcs.cunit = ["deg", "deg", "um"]
+        wcs.wcs.crpix = [4.5, 4.5, 1.0]
+        wcs.wcs.crval = [127.6, -39.1, 0.8]
+        wcs.wcs.cdelt = [-0.01, 0.01, 0.04]
     image_hdu.header.update(wcs.to_header())
     hdus = fits.HDUList([
         primary,
@@ -64,6 +90,9 @@ def test_inspect_cube_returns_real_channel_metadata_and_masks_no_coverage():
     assert metadata["detector"] == 1
     assert metadata["subchannel"] == 1
     assert metadata["coverage_fraction"] == pytest.approx(63 / 64)
+    assert metadata["flags_nonzero_pixel_count"] == 1
+    assert metadata["flags_total_nonzero_pixel_count"] == 2
+    assert metadata["zodiacal_light_subtracted"] is True
     assert np.isnan(plane[0, 0])
     assert np.isfinite(plane[0, 1])
 
@@ -205,3 +234,135 @@ def test_query_pixel_mapping_matches_png_pixel_coordinates_for_off_center_target
     with Image.open(BytesIO(png)) as image:
         assert image.size == (plane.shape[1], plane.shape[0])
         assert image.size == (8, 8)
+
+
+
+def test_inspect_cube_uses_wcs_to_find_swapped_spectral_axis():
+    metadata, plane = inspect_cube(make_cube_fixture(swapped_axes=True), channel_index=0)
+
+    assert plane.shape == (8, 8)
+    assert plane[0, 1] == pytest.approx(1.0)
+    assert metadata["coverage_fraction"] == pytest.approx(63 / 64)
+    assert metadata["flags_nonzero_pixel_count"] == 1
+    assert metadata["flags_total_nonzero_pixel_count"] == 2
+
+
+def test_inspect_cube_reads_one_channel_from_a_local_fits_path(tmp_path):
+    path = tmp_path / "cube.fits"
+    path.write_bytes(make_cube_fixture())
+
+    metadata, plane = inspect_cube(path, channel_index=0)
+
+    assert metadata["channel_number"] == 1
+    assert plane.shape == (8, 8)
+    assert np.isfinite(plane[0, 1])
+
+
+def test_compressed_image_hdu_supports_section_reads():
+    compressed = fits.CompImageHDU(
+        data=np.arange(102 * 8 * 8, dtype=np.float32).reshape(102, 8, 8),
+        name="IMAGE",
+    )
+
+    plane = spherex_cube._extract_channel_slice(compressed, spectral_axis=0, channel_index=3)
+
+    assert plane.shape == (8, 8)
+    assert plane[0, 0] == pytest.approx(3 * 64)
+
+
+def test_download_cube_file_streams_gzip_fits_and_removes_temp_file(monkeypatch):
+    raw_fits = make_cube_fixture()
+    compressed_fits = gzip.compress(raw_fits)
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"Content-Length": str(len(compressed_fits))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=1024):
+            for offset in range(0, len(compressed_fits), 512):
+                yield compressed_fits[offset:offset + 512]
+
+    monkeypatch.setattr(spherex_cube.requests, "get", lambda *args, **kwargs: FakeResponse())
+
+    with download_cube_file("https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/cube.fits.gz") as path:
+        assert path.exists()
+        metadata, plane = inspect_cube(path, channel_index=0)
+        assert metadata["channel_number"] == 1
+        assert np.isfinite(plane[0, 1])
+
+    assert not path.exists()
+
+
+def test_download_cube_file_rejects_oversized_content_length_before_reading(monkeypatch):
+    monkeypatch.setattr(spherex_cube, "MAX_FITS_BYTES", 10)
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"Content-Length": "11"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            raise AssertionError("The response body must not be read")
+
+    monkeypatch.setattr(spherex_cube.requests, "get", lambda *args, **kwargs: FakeResponse())
+
+    with pytest.raises(CubeUpstreamError, match="download limit"):
+        with download_cube_file("https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/large.fits"):
+            pass
+
+
+def test_download_cube_file_rejects_truncated_gzip(monkeypatch):
+    compressed_fits = gzip.compress(make_cube_fixture())[:-4]
+
+    class FakeResponse:
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            yield compressed_fits
+
+    monkeypatch.setattr(spherex_cube.requests, "get", lambda *args, **kwargs: FakeResponse())
+
+    with pytest.raises(CubeUpstreamError, match="truncated gzip"):
+        with download_cube_file("https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/truncated.fits.gz"):
+            pass
+
+
+def test_preview_png_keeps_fits_pixel_row_order():
+    from PIL import Image
+
+    plane = np.arange(64, dtype=np.float32).reshape(8, 8)
+    png = render_preview_png(plane)
+
+    with Image.open(BytesIO(png)) as image:
+        rgba = image.convert("RGBA")
+        assert rgba.size == (8, 8)
+        # FITS NumPy row y=7 remains PNG row y=7; no vertical flip is applied.
+        assert rgba.getpixel((7, 7))[0] > rgba.getpixel((7, 0))[0]
+        assert rgba.getpixel((7, 7))[0] > rgba.getpixel((0, 7))[0]
