@@ -77,10 +77,13 @@ def _stream_mef_response(response: requests.Response, sink: Any) -> int:
     content_length = response.headers.get("Content-Length")
     if content_length is not None:
         try:
-            if int(content_length) > MAX_MEF_BYTES:
-                raise MefUpstreamError("MEF cutout exceeds the configured download limit")
-        except ValueError:
-            pass
+            announced_size = int(content_length)
+        except (TypeError, ValueError) as exc:
+            raise MefUpstreamError("Archive returned an invalid MEF Content-Length") from exc
+        if announced_size < 0:
+            raise MefUpstreamError("Archive returned a negative MEF Content-Length")
+        if announced_size > MAX_MEF_BYTES:
+            raise MefUpstreamError("MEF cutout exceeds the configured download limit")
 
     raw_total = 0
     out_total = 0
