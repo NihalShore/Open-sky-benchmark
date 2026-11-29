@@ -104,6 +104,7 @@ def discover_cube_products(
     products: list[tuple[float, dict[str, Any]]] = []
     candidate_rows = 0
     untrusted_rows = 0
+    rejected_url_samples: list[str] = []
 
     for row in table:
         product_type = _value(row, "dataproduct_type")
@@ -112,10 +113,24 @@ def discover_cube_products(
             continue
         candidate_rows += 1
 
+        raw_access_url = _value(row, "access_url")
         try:
-            access_url = trusted_cube_url(_value(row, "access_url"))
-        except (TypeError, ValueError, CubeDataError):
+            access_url = trusted_cube_url(raw_access_url)
+        except (TypeError, ValueError, CubeDataError) as exc:
             untrusted_rows += 1
+            if len(rejected_url_samples) < 3:
+                try:
+                    parsed = urlparse(raw_access_url) if isinstance(raw_access_url, str) else None
+                    if parsed is None:
+                        descriptor = f"type={type(raw_access_url).__name__}, value=missing"
+                    else:
+                        descriptor = (
+                            f"scheme={parsed.scheme or 'missing'}, host={parsed.hostname or 'missing'}, "
+                            f"port={parsed.port or 'default'}, path={parsed.path[:100]}"
+                        )
+                except ValueError:
+                    descriptor = "URL parsing failed"
+                rejected_url_samples.append(f"{descriptor}; reason={exc}")
             continue
 
         row_ra = _value(row, "s_ra")
@@ -149,7 +164,11 @@ def discover_cube_products(
         ))
 
     if candidate_rows and untrusted_rows == candidate_rows:
-        raise CubeUpstreamError("Archive returned only untrusted cube URLs")
+        examples = " | ".join(rejected_url_samples)
+        raise CubeUpstreamError(
+            "Archive returned only untrusted cube URLs"
+            + (f"; examples: {examples}" if examples else "")
+        )
 
     products.sort(key=lambda item: item[0])
     return [product for _, product in products]
