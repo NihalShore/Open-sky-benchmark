@@ -36,7 +36,7 @@ jobs:
         working-directory: backend
         run: |
           set -o pipefail
-          python scripts/validate_live_cube.py | tee "$RUNNER_TEMP/irsa-live-cube-report.json"
+          PYTHONPATH=. python scripts/validate_live_cube.py | tee "$RUNNER_TEMP/irsa-live-cube-report.json"
 
       - name: Publish live archive report
         if: always()
