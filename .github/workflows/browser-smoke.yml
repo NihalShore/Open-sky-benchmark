@@ -1,0 +1,37 @@
+name: Browser viewer smoke test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/browser-smoke.yml"
+      - "tests/browser/**"
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/browser-smoke.yml"
+      - "tests/browser/**"
+
+permissions:
+  contents: read
+
+jobs:
+  browser-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright
+        run: npm install --no-save playwright
+      - name: Install browser
+        run: npx playwright install --with-deps chromium
+      - name: Start static site
+        run: |
+          python -m http.server 4173 --directory web > /tmp/site.log 2>&1 &
+          echo $! > /tmp/site.pid
+      - name: Run browser checks
+        run: node tests/browser/smoke.mjs
