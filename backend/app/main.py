@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 import os
 import requests
+import threading
+from collections import OrderedDict
 from typing import Literal
 from uuid import uuid4
 
@@ -17,14 +19,87 @@ from app.services.irsa import ALLOWED_COLLECTIONS, search_spherex
 from app.services.neowise import search_neowise_with_status
 from app.services.spherex_cube import (
     CubeDataError,
+    CubeUpstreamError,
     discover_cube_products,
-    download_cube,
+    download_cube_file,
     inspect_cube,
     render_preview_png,
     trusted_cube_url,
 )
 
 logger = logging.getLogger(__name__)
+
+_PREVIEW_CACHE_MAX_ENTRIES = 24
+_PREVIEW_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_preview_cache_bytes = 0
+_preview_cache: OrderedDict[tuple[str, int, float, float], tuple[dict, bytes]] = OrderedDict()
+_preview_cache_lock = threading.Lock()
+_cube_download_semaphore = threading.BoundedSemaphore(1)
+
+
+def _get_cached_preview(
+    key: tuple[str, int, float, float],
+) -> tuple[dict, bytes] | None:
+    with _preview_cache_lock:
+        value = _preview_cache.get(key)
+        if value is not None:
+            _preview_cache.move_to_end(key)
+        return value
+
+
+def _put_cached_preview(
+    key: tuple[str, int, float, float],
+    value: tuple[dict, bytes],
+) -> None:
+    global _preview_cache_bytes
+    preview_size = len(value[1])
+    if preview_size > _PREVIEW_CACHE_MAX_BYTES:
+        return
+
+    with _preview_cache_lock:
+        previous = _preview_cache.pop(key, None)
+        if previous is not None:
+            _preview_cache_bytes -= len(previous[1])
+
+        _preview_cache[key] = value
+        _preview_cache_bytes += preview_size
+        while (
+            len(_preview_cache) > _PREVIEW_CACHE_MAX_ENTRIES
+            or _preview_cache_bytes > _PREVIEW_CACHE_MAX_BYTES
+        ):
+            _, (_, evicted_png) = _preview_cache.popitem(last=False)
+            _preview_cache_bytes -= len(evicted_png)
+
+
+def _fetch_and_render_cube_channel(
+    access_url: str,
+    channel_index: int,
+    ra_deg: float,
+    dec_deg: float,
+    *,
+    render_png: bool = True,
+) -> tuple[dict, bytes | None]:
+    if not _cube_download_semaphore.acquire(timeout=15):
+        raise HTTPException(status_code=503, detail="Cube preview service is busy; retry shortly")
+    try:
+        with download_cube_file(access_url) as cube_path:
+            metadata, plane = inspect_cube(
+                cube_path,
+                channel_index,
+                ra_deg=ra_deg,
+                dec_deg=dec_deg,
+            )
+            png = render_preview_png(plane) if render_png else None
+            return metadata, png
+    finally:
+        _cube_download_semaphore.release()
+
+
+def _safe_header_value(value: object, fallback: str = "") -> str:
+    text = str(value if value is not None else fallback)
+    cleaned = "".join(ch for ch in text if 32 <= ord(ch) < 127)
+    return cleaned.strip() or fallback
+
 
 app = FastAPI(
     title="SPHEREx TimeLens API",
@@ -295,7 +370,8 @@ async def cube_preview(
     access_url: str | None = Query(default=None, min_length=1, max_length=2048),
     metadata_only: bool = Query(default=False),
 ) -> Response:
-    """Return a display-only PNG made from a real DR1 FITS cube channel."""
+    """Return one display-only PNG after bounded, disk-backed FITS inspection."""
+    product: dict = {}
     try:
         if access_url:
             product_url = trusted_cube_url(access_url)
@@ -305,44 +381,61 @@ async def cube_preview(
             )
             if not products:
                 raise HTTPException(status_code=404, detail="No DR1 cube tile covers this position")
-            product_url = products[0]["access_url"]
-        payload = await run_in_threadpool(download_cube, product_url)
-        metadata, plane = await run_in_threadpool(
-            inspect_cube,
-            payload,
-            channel_index,
-            ra_deg=ra_deg,
-            dec_deg=dec_deg,
-        )
+            product = products[0]
+            product_url = product["access_url"]
+
+        cache_key = (product_url, channel_index, round(ra_deg, 8), round(dec_deg, 8))
+        cached = None if metadata_only else _get_cached_preview(cache_key)
+        if cached is not None:
+            metadata, png = cached
+        else:
+            metadata, png = await run_in_threadpool(
+                _fetch_and_render_cube_channel,
+                product_url,
+                channel_index,
+                ra_deg,
+                dec_deg,
+                render_png=not metadata_only,
+            )
+            if not metadata_only and png is not None:
+                _put_cached_preview(cache_key, (metadata, png))
+
         if metadata_only:
             return JSONResponse(content=metadata)
-        png = await run_in_threadpool(render_preview_png, plane)
+        if png is None:
+            raise CubeUpstreamError("Cube preview renderer returned no image")
     except HTTPException:
         raise
+    except CubeUpstreamError as exc:
+        logger.warning("Upstream cube preview failure: %s", exc)
+        raise HTTPException(status_code=502, detail="IRSA cube download or inspection failed") from exc
     except CubeDataError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("SPHEREx cube preview failed")
         raise HTTPException(status_code=502, detail="Could not retrieve or inspect the cube; retry later") from exc
 
+    observation_id = product.get("observation_id") or metadata.get("observation_id")
     headers = {
         "X-SPHEREX-Source": "NASA/IPAC IRSA",
         "X-SPHEREX-Product": "DR1 All-Sky Cube",
-        "X-SPHEREX-Channel": str(metadata["channel_number"]),
-        "X-SPHEREX-Coverage-Fraction": str(metadata["coverage_fraction"]),
-        "X-SPHEREX-Units": str(metadata["units"]),
-        "X-SPHEREX-Flags-Nonzero-Pixels": str(metadata.get("flags_nonzero_pixel_count", 0)),
+        "X-SPHEREX-Channel": _safe_header_value(metadata.get("channel_number"), "0"),
+        "X-SPHEREX-Coverage-Fraction": _safe_header_value(metadata.get("coverage_fraction"), "0"),
+        "X-SPHEREX-Units": _safe_header_value(metadata.get("units"), "unknown"),
+        "X-SPHEREX-Flags-Nonzero-Pixels": _safe_header_value(metadata.get("flags_nonzero_pixel_count", 0), "0"),
         "X-SPHEREX-Synthetic": "false",
         "Cache-Control": "no-store",
     }
-    if metadata["wavelength_um"] is not None:
-        headers["X-SPHEREX-Wavelength-Um"] = str(metadata["wavelength_um"])
+    if observation_id:
+        headers["X-SPHEREX-Observation-Id"] = _safe_header_value(observation_id)
+    if metadata.get("wavelength_um") is not None:
+        headers["X-SPHEREX-Wavelength-Um"] = _safe_header_value(metadata["wavelength_um"])
     image_shape = metadata.get("image_shape")
     if isinstance(image_shape, list) and len(image_shape) == 2:
-        headers["X-SPHEREX-Image-Height"] = str(image_shape[0])
-        headers["X-SPHEREX-Image-Width"] = str(image_shape[1])
+        headers["X-SPHEREX-Image-Height"] = _safe_header_value(image_shape[0])
+        headers["X-SPHEREX-Image-Width"] = _safe_header_value(image_shape[1])
     query_pixel = metadata.get("query_pixel")
     if isinstance(query_pixel, dict):
-        headers["X-SPHEREX-Query-Pixel-X"] = str(query_pixel["x"])
-        headers["X-SPHEREX-Query-Pixel-Y"] = str(query_pixel["y"])
+        headers["X-SPHEREX-Query-Pixel-X"] = _safe_header_value(query_pixel.get("x"))
+        headers["X-SPHEREX-Query-Pixel-Y"] = _safe_header_value(query_pixel.get("y"))
     return Response(content=png, media_type="image/png", headers=headers)
