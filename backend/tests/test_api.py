@@ -205,11 +205,6 @@ def test_cube_preview_reuses_the_discovered_irsa_url(monkeypatch, tmp_path):
         raise AssertionError("preview should reuse the URL returned by cube search")
 
     @contextmanager
-    def fail_discovery_context(url):
-        raise AssertionError("This branch must use the URL returned by cube search")
-        yield tmp_path / "unreachable.fits"
-
-    @contextmanager
     def fake_download(url):
         assert url == product_url
         cube_path = tmp_path / "cube.fits"
