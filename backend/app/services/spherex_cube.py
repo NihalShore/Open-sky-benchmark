@@ -139,10 +139,13 @@ def _stream_response_to_sink(response: requests.Response, sink: Any) -> int:
     content_length = response.headers.get("Content-Length")
     if content_length is not None:
         try:
-            if int(content_length) > MAX_FITS_BYTES:
-                raise CubeUpstreamError("Cube exceeds the configured download limit")
-        except ValueError:
-            pass
+            announced_size = int(content_length)
+        except (TypeError, ValueError) as exc:
+            raise CubeUpstreamError("Archive returned an invalid Content-Length") from exc
+        if announced_size < 0:
+            raise CubeUpstreamError("Archive returned a negative Content-Length")
+        if announced_size > MAX_FITS_BYTES:
+            raise CubeUpstreamError("Cube exceeds the configured download limit")
 
     raw_total = 0
     out_total = 0
@@ -303,10 +306,9 @@ def _extract_channel_slice(hdu: Any, spectral_axis: int, channel_index: int) -> 
         for axis in range(len(shape))
     )
     if isinstance(hdu, fits.CompImageHDU):
-        total_bytes = int(np.prod(shape)) * 4
-        if total_bytes > MAX_FITS_BYTES:
-            raise CubeUpstreamError("Compressed FITS cube exceeds uncompressed memory budget")
-        return np.asarray(hdu.data[indexer])
+        raise CubeUpstreamError(
+            "Compressed FITS image HDUs are not supported by bounded channel extraction"
+        )
     return np.asarray(hdu.section[indexer])
 
 
