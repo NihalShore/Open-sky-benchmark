@@ -1,8 +1,8 @@
-"""DR1 All-Sky Cube discovery and FITS inspection.
+"""DR1 All-Sky Cube tile resolution and bounded FITS inspection.
 
-This service uses IRSA SIA2 for tile discovery and reads the actual FITS
-IMAGE/NHITS/FLAGS/SPECTRAL_CHANNELS extensions. HiPS PNGs are intentionally
-not used for scientific measurements.
+Coordinates resolve to IRSA's documented NESTED Norder-5 HiPS FITS path.
+The selected IMAGE/NHITS/FLAGS channel is read from disk; HiPS PNGs remain
+display-only and are not used for scientific measurements.
 """
 from __future__ import annotations
 
