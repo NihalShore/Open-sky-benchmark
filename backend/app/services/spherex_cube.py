@@ -21,13 +21,20 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from PIL import Image
 
-from app.services.irsa import query_sia, validate_sky_query
+from app.services.irsa import validate_sky_query
 
 IRSA_HOST = "irsa.ipac.caltech.edu"
 CUBE_COLLECTION = "spherex_dr1_cube"
 # A DR1 tile carries IMAGE, NHITS, and FLAGS for 102 channels.
 # The full official FITS product can exceed the previous 300 MiB cap.
 MAX_FITS_BYTES = 512 * 1024 * 1024
+HIPS_ORDER = 5
+HIPS_NSIDE = 1 << HIPS_ORDER
+HIPS_TILE_COUNT = 12 * HIPS_NSIDE * HIPS_NSIDE
+HIPS_DATA_BASE_URL = (
+    "https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/"
+    "hips5_cube/hips_20261026"
+)
 REQUEST_TIMEOUT = (10, 90)
 
 
@@ -55,35 +62,60 @@ def trusted_cube_url(value: str) -> str:
     return value
 
 
-MAX_CUBE_SEARCH_RECORDS = 100
 GZIP_MAGIC = b"\x1f\x8b"
 SPECTRAL_CTYPE_PREFIXES = ("WAVE", "FREQ", "ENER", "AWAV", "VRAD", "VOPT", "SPEC", "CHAN")
 
 
-def _value(row: Any, key: str) -> Any:
-    """Read a table field and normalize NumPy/Astropy scalars."""
-    try:
-        value = row[key]
-        if value is None or np.ma.is_masked(value):
-            return None
-        if isinstance(value, np.generic):
-            value = value.item()
-        if isinstance(value, bytes):
-            return value.decode("utf-8", errors="replace").rstrip("\x00 ")
-        if isinstance(value, float) and not np.isfinite(value):
-            return None
-        return value if isinstance(value, (str, int, float, bool)) else str(value)
-    except (KeyError, TypeError, ValueError, IndexError):
-        return None
+def _spread_healpix_bits(value: int) -> int:
+    result = 0
+    for bit in range(16):
+        result |= ((value >> bit) & 1) << (2 * bit)
+    return result
 
 
-def _is_fits_cube_row(data_product_type: Any, access_format: Any) -> bool:
-    if isinstance(data_product_type, str) and data_product_type.strip().lower() not in {"", "cube"}:
-        return False
-    if isinstance(access_format, str) and access_format.strip():
-        if "fits" not in access_format.strip().lower():
-            return False
-    return True
+def radec_to_hips_tile(ra_deg: float, dec_deg: float) -> int:
+    """Return the NESTED Norder-5 HiPS tile used by the IRSA DR1 All-Sky Cube."""
+    validate_sky_query(ra_deg, dec_deg, 1.0)
+    nside = HIPS_NSIDE
+    ra = ((float(ra_deg) % 360.0) + 360.0) % 360.0
+    z = float(np.sin(np.deg2rad(float(dec_deg))))
+    za = abs(z)
+    tt = ra / 90.0
+
+    if za <= 2.0 / 3.0:
+        temp1 = nside * (0.5 + tt)
+        temp2 = nside * z * 0.75
+        jp = int(np.floor(temp1 - temp2))
+        jm = int(np.floor(temp1 + temp2))
+        ifp = jp // nside
+        ifm = jm // nside
+        if ifp == ifm:
+            face = (ifp & 3) | 4
+        elif ifp < ifm:
+            face = ifp & 3
+        else:
+            face = (ifm & 3) + 8
+        ix = jm & (nside - 1)
+        iy = nside - (jp & (nside - 1)) - 1
+    else:
+        ntt = min(int(np.floor(tt)), 3)
+        tp = tt - ntt
+        temp = nside * np.sqrt(3.0 * (1.0 - za))
+        jp = min(int(np.floor(tp * temp)), nside - 1)
+        jm = min(int(np.floor((1.0 - tp) * temp)), nside - 1)
+        if z >= 0:
+            face = ntt
+            ix = nside - jm - 1
+            iy = nside - jp - 1
+        else:
+            face = ntt + 8
+            ix = jp
+            iy = jm
+
+    tile_id = face * nside * nside + _spread_healpix_bits(ix) + 2 * _spread_healpix_bits(iy)
+    if not 0 <= tile_id < HIPS_TILE_COUNT:
+        raise CubeDataError("Could not resolve a valid Norder-5 HEALPix tile")
+    return tile_id
 
 
 def discover_cube_products(
@@ -91,87 +123,36 @@ def discover_cube_products(
     dec_deg: float,
     radius_arcsec: float = 30,
 ) -> list[dict[str, Any]]:
-    """Find bounded DR1 All-Sky Cube products, nearest tile first."""
-    position = validate_sky_query(ra_deg, dec_deg, radius_arcsec)
-    table = query_sia(
-        ra_deg,
-        dec_deg,
-        radius_arcsec,
-        [CUBE_COLLECTION],
-        maxrec=MAX_CUBE_SEARCH_RECORDS,
+    """Resolve the official DR1 HiPS FITS tile covering an ICRS position.
+
+    IRSA documents the All-Sky Cube access path as
+    hips5_cube/hips_20261026/Norder5/Dir.../Npix..._cube.fits.
+    The FITS product is keyed by the coordinate's NESTED Norder-5 tile.
+    """
+    validate_sky_query(ra_deg, dec_deg, radius_arcsec)
+    tile_id = radec_to_hips_tile(ra_deg, dec_deg)
+    directory = (tile_id // 10000) * 10000
+    access_url = (
+        f"{HIPS_DATA_BASE_URL}/Norder{HIPS_ORDER}/Dir{directory}/"
+        f"Npix{tile_id}_cube.fits"
     )
+    access_url = trusted_cube_url(access_url)
 
-    products: list[tuple[float, dict[str, Any]]] = []
-    candidate_rows = 0
-    untrusted_rows = 0
-    rejected_url_samples: list[str] = []
+    return [{
+        "observation_id": f"Npix{tile_id}_cube",
+        "collection": CUBE_COLLECTION,
+        "data_product_type": "cube",
+        "access_format": "application/fits",
+        "ra_deg": float(ra_deg),
+        "dec_deg": float(dec_deg),
+        "tile_id": tile_id,
+        "hips_order": HIPS_ORDER,
+        "access_url": access_url,
+        "access_method": "documented IRSA NESTED HiPS tile path",
+        "source_archive": "NASA/IPAC IRSA",
+        "synthetic": False,
+    }]
 
-    for row in table:
-        product_type = _value(row, "dataproduct_type")
-        access_format = _value(row, "access_format")
-        if not _is_fits_cube_row(product_type, access_format):
-            continue
-        candidate_rows += 1
-
-        raw_access_url = _value(row, "access_url")
-        try:
-            access_url = trusted_cube_url(raw_access_url)
-        except (TypeError, ValueError, CubeDataError) as exc:
-            untrusted_rows += 1
-            if len(rejected_url_samples) < 3:
-                try:
-                    parsed = urlparse(raw_access_url) if isinstance(raw_access_url, str) else None
-                    if parsed is None:
-                        descriptor = f"type={type(raw_access_url).__name__}, value=missing"
-                    else:
-                        descriptor = (
-                            f"scheme={parsed.scheme or 'missing'}, host={parsed.hostname or 'missing'}, "
-                            f"port={parsed.port or 'default'}, path={parsed.path[:100]}"
-                        )
-                except ValueError:
-                    descriptor = "URL parsing failed"
-                rejected_url_samples.append(f"{descriptor}; reason={exc}")
-            continue
-
-        row_ra = _value(row, "s_ra")
-        row_dec = _value(row, "s_dec")
-        separation_deg = float("inf")
-        if isinstance(row_ra, (int, float)) and isinstance(row_dec, (int, float)):
-            try:
-                tile_position = SkyCoord(
-                    ra=float(row_ra),
-                    dec=float(row_dec),
-                    unit="deg",
-                    frame="icrs",
-                )
-                separation_deg = float(position.separation(tile_position).deg)
-            except Exception:
-                separation_deg = float("inf")
-
-        products.append((
-            separation_deg,
-            {
-                "observation_id": _value(row, "obs_id"),
-                "collection": _value(row, "obs_collection"),
-                "ra_deg": row_ra,
-                "dec_deg": row_dec,
-                "data_product_type": product_type,
-                "access_format": access_format,
-                "access_url": access_url,
-                "source_archive": "NASA/IPAC IRSA",
-                "synthetic": False,
-            },
-        ))
-
-    if candidate_rows and untrusted_rows == candidate_rows:
-        examples = " | ".join(rejected_url_samples)
-        raise CubeUpstreamError(
-            "Archive returned only untrusted cube URLs"
-            + (f"; examples: {examples}" if examples else "")
-        )
-
-    products.sort(key=lambda item: item[0])
-    return [product for _, product in products]
 
 
 def _stream_response_to_sink(response: requests.Response, sink: Any) -> int:
