@@ -75,9 +75,12 @@ def _spread_healpix_bits(value: int) -> int:
 
 def radec_to_hips_tile(ra_deg: float, dec_deg: float) -> int:
     """Return the NESTED Norder-5 HiPS tile used by the IRSA DR1 All-Sky Cube."""
-    validate_sky_query(ra_deg, dec_deg, 1.0)
+    if isinstance(ra_deg, bool):
+        raise ValueError("ra_deg must be a finite number")
+    normalized_ra = ((float(ra_deg) % 360.0) + 360.0) % 360.0
+    validate_sky_query(normalized_ra, dec_deg, 1.0)
     nside = HIPS_NSIDE
-    ra = ((float(ra_deg) % 360.0) + 360.0) % 360.0
+    ra = normalized_ra
     z = float(np.sin(np.deg2rad(float(dec_deg))))
     za = abs(z)
     tt = ra / 90.0
