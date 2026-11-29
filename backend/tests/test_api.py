@@ -1,9 +1,24 @@
+from contextlib import contextmanager
 from fastapi.testclient import TestClient
 
 from app.main import app
 from app import main
 
 client = TestClient(app)
+
+
+def install_fake_cube_download(monkeypatch, tmp_path, expected_url):
+    @contextmanager
+    def fake_download(url):
+        assert url == expected_url
+        cube_path = tmp_path / "cube.fits"
+        cube_path.write_bytes(b"SIMPLE-fits-fixture")
+        try:
+            yield cube_path
+        finally:
+            cube_path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(main, "download_cube_file", fake_download)
 
 
 def test_health_does_not_call_remote_archive():
@@ -79,7 +94,7 @@ def test_cube_search_uses_dr1_cube_collection_and_returns_provenance(monkeypatch
     assert payload["products"][0]["synthetic"] is False
 
 
-def test_cube_preview_returns_png_and_provenance_headers(monkeypatch):
+def test_cube_preview_returns_png_and_provenance_headers(monkeypatch, tmp_path):
     metadata = {
         "channel_number": 1,
         "wavelength_um": 0.8,
@@ -91,10 +106,16 @@ def test_cube_preview_returns_png_and_provenance_headers(monkeypatch):
     monkeypatch.setattr(main, "discover_cube_products", lambda *args: [
         {"access_url": "https://irsa.ipac.caltech.edu/example.fits"}
     ])
-    monkeypatch.setattr(main, "download_cube", lambda url: b"SIMPLE-fits-fixture")
-    monkeypatch.setattr(main, "inspect_cube", lambda payload, channel, **kwargs: (metadata, object()))
+    product_url = "https://irsa.ipac.caltech.edu/example.fits"
+    monkeypatch.setattr(main, "discover_cube_products", lambda *args: [
+        {"observation_id": "Npix-test", "access_url": product_url}
+    ])
+    install_fake_cube_download(monkeypatch, tmp_path, product_url)
+    monkeypatch.setattr(main, "inspect_cube", lambda path, channel, **kwargs: (metadata, object()))
     monkeypatch.setattr(main, "render_preview_png", lambda plane: b"\x89PNG\r\n\x1a\nfixture")
 
+    main._preview_cache.clear()
+    main._preview_cache_bytes = 0
     response = client.get("/api/v1/cube/preview?ra_deg=127.6&dec_deg=-39.1&channel_index=0")
 
     assert response.status_code == 200
@@ -106,6 +127,10 @@ def test_cube_preview_returns_png_and_provenance_headers(monkeypatch):
     assert response.headers["x-spherex-query-pixel-x"] == "10.5"
     assert response.headers["x-spherex-query-pixel-y"] == "20.5"
     assert response.headers["x-spherex-image-width"] == "512"
+    assert response.headers["x-spherex-observation-id"] == "Npix-test"
+    assert not (tmp_path / "cube.fits").exists()
+    main._preview_cache.clear()
+    main._preview_cache_bytes = 0
 
 
 
@@ -167,7 +192,7 @@ def test_cors_allows_time_lens_preview_origin():
     assert response.headers["access-control-allow-origin"].startswith("https://open-sky-timelens-")
 
 
-def test_cube_preview_reuses_the_discovered_irsa_url(monkeypatch):
+def test_cube_preview_reuses_the_discovered_irsa_url(monkeypatch, tmp_path):
     metadata = {
         "channel_number": 1,
         "wavelength_um": 0.8,
@@ -179,13 +204,26 @@ def test_cube_preview_reuses_the_discovered_irsa_url(monkeypatch):
     def fail_discovery(*args):
         raise AssertionError("preview should reuse the URL returned by cube search")
 
+    @contextmanager
+    def fail_discovery_context(url):
+        raise AssertionError("This branch must use the URL returned by cube search")
+        yield tmp_path / "unreachable.fits"
+
+    @contextmanager
     def fake_download(url):
         assert url == product_url
-        return b"SIMPLE-fits-fixture"
+        cube_path = tmp_path / "cube.fits"
+        cube_path.write_bytes(b"SIMPLE-fits-fixture")
+        try:
+            yield cube_path
+        finally:
+            cube_path.unlink(missing_ok=True)
 
     monkeypatch.setattr(main, "discover_cube_products", fail_discovery)
-    monkeypatch.setattr(main, "download_cube", fake_download)
-    monkeypatch.setattr(main, "inspect_cube", lambda payload, channel, **kwargs: (metadata, object()))
+    monkeypatch.setattr(main, "download_cube_file", fake_download)
+    monkeypatch.setattr(main, "inspect_cube", lambda path, channel, **kwargs: (metadata, object()))
+    main._preview_cache.clear()
+    main._preview_cache_bytes = 0
     monkeypatch.setattr(main, "render_preview_png", lambda plane: b"\x89PNG\r\n\x1a\nfixture")
 
     response = client.get(
@@ -200,6 +238,9 @@ def test_cube_preview_reuses_the_discovered_irsa_url(monkeypatch):
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/png"
+    assert not (tmp_path / "cube.fits").exists()
+    main._preview_cache.clear()
+    main._preview_cache_bytes = 0
 
 
 def test_cube_preview_rejects_untrusted_access_url():
@@ -215,7 +256,7 @@ def test_cube_preview_rejects_untrusted_access_url():
     assert response.status_code == 422
 
 
-def test_cube_preview_metadata_mode_returns_inspected_metadata(monkeypatch):
+def test_cube_preview_metadata_mode_returns_inspected_metadata(monkeypatch, tmp_path):
     metadata = {
         "channel_number": 1,
         "wavelength_um": 0.8,
@@ -227,8 +268,8 @@ def test_cube_preview_metadata_mode_returns_inspected_metadata(monkeypatch):
     monkeypatch.setattr(main, "discover_cube_products", lambda *args: [
         {"access_url": product_url}
     ])
-    monkeypatch.setattr(main, "download_cube", lambda url: b"SIMPLE-fits-fixture")
-    monkeypatch.setattr(main, "inspect_cube", lambda payload, channel, **kwargs: (metadata, object()))
+    install_fake_cube_download(monkeypatch, tmp_path, product_url)
+    monkeypatch.setattr(main, "inspect_cube", lambda path, channel, **kwargs: (metadata, object()))
     monkeypatch.setattr(
         main, "render_preview_png",
         lambda plane: (_ for _ in ()).throw(AssertionError("metadata mode should not render PNG")),
@@ -246,6 +287,7 @@ def test_cube_preview_metadata_mode_returns_inspected_metadata(monkeypatch):
     assert response.status_code == 200
     assert response.json()["source_archive"] == "NASA/IPAC IRSA"
     assert response.json()["synthetic"] is False
+    assert not (tmp_path / "cube.fits").exists()
 
 
 def test_hips_metadata_returns_official_102_channel_wavelengths(monkeypatch):
@@ -310,3 +352,24 @@ def test_hips_frame_returns_404_for_unpublished_channel(monkeypatch):
 
     assert response.status_code == 404
     assert "does not publish this HiPS frame" in response.json()["detail"]
+
+
+def test_preview_cache_enforces_total_memory_budget(monkeypatch):
+    main._preview_cache.clear()
+    monkeypatch.setattr(main, "_PREVIEW_CACHE_MAX_ENTRIES", 2)
+    monkeypatch.setattr(main, "_PREVIEW_CACHE_MAX_BYTES", 5)
+    monkeypatch.setattr(main, "_preview_cache_bytes", 0)
+
+    first = ("first", 0, 1.0, 1.0)
+    second = ("second", 0, 1.0, 1.0)
+    too_large = ("too-large", 0, 1.0, 1.0)
+    main._put_cached_preview(first, ({"channel": 0}, b"1234"))
+    main._put_cached_preview(second, ({"channel": 1}, b"5678"))
+
+    assert main._get_cached_preview(first) is None
+    assert main._get_cached_preview(second) == ({"channel": 1}, b"5678")
+    assert main._preview_cache_bytes == 4
+
+    main._put_cached_preview(too_large, ({"channel": 2}, b"123456"))
+    assert main._get_cached_preview(too_large) is None
+    assert main._preview_cache_bytes == 4
