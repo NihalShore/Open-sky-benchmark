@@ -132,7 +132,7 @@ app.add_middleware(
         "X-SPHEREX-Coverage-Fraction", "X-SPHEREX-Units", "X-SPHEREX-Synthetic",
         "X-SPHEREX-Wavelength-Um", "X-SPHEREX-Flags-Nonzero-Pixels",
         "X-SPHEREX-Query-Pixel-X", "X-SPHEREX-Query-Pixel-Y",
-        "X-SPHEREX-Image-Width", "X-SPHEREX-Image-Height",
+        "X-SPHEREX-Image-Width", "X-SPHEREX-Image-Height", "X-SPHEREX-Observation-Id",
     ],
     max_age=600,
 )
