@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -20,11 +21,11 @@ from app.services.spherex_cube import (
 
 
 DEFAULT_FIELDS = (
+    ("IRSA notebook example (Npix445)", 60.8109955, 51.3404038),
     ("TimeLens reference field", 127.69444, -39.17760),
     ("WISE 0855", 133.795, -7.245),
     ("Barnard's Star", 269.452, 4.693),
     ("Epsilon Indi", 330.84, -56.786),
-    ("alternate sky field", 60.8109955, 51.3404038),
 )
 
 
@@ -108,7 +109,7 @@ def validate_product(product: dict, channel_index: int, query_ra: float, query_d
         if high <= low:
             high = low + 1.0
         expected_gray = int(np.clip((float(plane[y, x]) - low) / (high - low), 0, 1) * 255)
-        with Image.open(__import__("io").BytesIO(png)) as image:
+        with Image.open(BytesIO(png)) as image:
             rgba = image.convert("RGBA")
             actual = rgba.getpixel((x, y))
             mirrored = rgba.getpixel((x, plane.shape[0] - 1 - y))
