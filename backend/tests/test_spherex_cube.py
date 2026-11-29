@@ -156,39 +156,50 @@ def test_download_cube_accepts_full_tile_over_previous_limit(monkeypatch):
 
 
 
-def test_discover_cube_products_uses_bounded_sia_query(monkeypatch):
-    calls = {}
 
-    def fake_query(ra_deg, dec_deg, radius_arcsec, collections, *, maxrec):
-        calls.update({
-            "ra_deg": ra_deg,
-            "dec_deg": dec_deg,
-            "radius_arcsec": radius_arcsec,
-            "collections": collections,
-            "maxrec": maxrec,
-        })
-        return [{
-            "obs_id": "Npix445_cube",
-            "obs_collection": "spherex_dr1_cube",
-            "dataproduct_type": "cube",
-            "access_format": "application/fits",
-            "access_url": "https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/example.fits",
-        }]
-
-    monkeypatch.setattr(spherex_cube, "query_sia", fake_query)
+def test_discover_cube_products_resolves_documented_norder5_tile_445():
     products = spherex_cube.discover_cube_products(60.8109955, 51.3404038, 30)
 
-    assert calls == {
-        "ra_deg": 60.8109955,
-        "dec_deg": 51.3404038,
-        "radius_arcsec": 30,
-        "collections": ["spherex_dr1_cube"],
-        "maxrec": spherex_cube.MAX_CUBE_SEARCH_RECORDS,
-    }
     assert len(products) == 1
-    assert products[0]["observation_id"] == "Npix445_cube"
-    assert products[0]["synthetic"] is False
+    product = products[0]
+    assert product["tile_id"] == 445
+    assert product["hips_order"] == 5
+    assert product["observation_id"] == "Npix445_cube"
+    assert product["collection"] == "spherex_dr1_cube"
+    assert product["source_archive"] == "NASA/IPAC IRSA"
+    assert product["synthetic"] is False
+    assert product["access_url"] == (
+        "https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/"
+        "hips5_cube/hips_20261026/Norder5/Dir0/Npix445_cube.fits"
+    )
 
+
+def test_hips_tile_resolver_matches_frontend_reference_positions():
+    expected = [
+        ((127.69444, -39.17760), 9822),
+        ((133.795, -7.245), 10226),
+        ((269.452, 4.693), 7945),
+        ((330.84, -56.786), 11391),
+        ((60.8109955, 51.3404038), 445),
+    ]
+    for (ra, dec), tile_id in expected:
+        assert spherex_cube.radec_to_hips_tile(ra, dec) == tile_id
+
+
+def test_hips_tile_resolver_wraps_right_ascension():
+    assert spherex_cube.radec_to_hips_tile(0.0, 12.0) == (
+        spherex_cube.radec_to_hips_tile(360.0, 12.0)
+    )
+    assert spherex_cube.radec_to_hips_tile(359.0, 12.0) == (
+        spherex_cube.radec_to_hips_tile(-1.0, 12.0)
+    )
+
+
+def test_cube_product_uses_dir10000_for_tiles_above_9999():
+    product = spherex_cube.discover_cube_products(133.795, -7.245)[0]
+
+    assert product["tile_id"] == 10226
+    assert "/Norder5/Dir10000/Npix10226_cube.fits" in product["access_url"]
 
 
 def test_inspect_cube_maps_query_position_through_image_celestial_wcs():
