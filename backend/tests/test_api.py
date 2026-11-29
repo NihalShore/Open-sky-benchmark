@@ -323,3 +323,21 @@ def test_cors_env_override_disables_preview_regex(monkeypatch):
     assert cors_kwargs["allow_origins"] == ["https://custom.example.org"]
     assert cors_kwargs["allow_origin_regex"] is None
     assert CORSMiddleware is not None
+
+
+def test_preview_cache_respects_total_byte_budget(monkeypatch):
+    main._preview_cache.clear()
+    monkeypatch.setattr(main, "_PREVIEW_CACHE_MAX", 2)
+    monkeypatch.setattr(main, "_PREVIEW_CACHE_MAX_BYTES", 5)
+    monkeypatch.setattr(main, "_preview_cache_bytes", 0)
+
+    main._put_cached_preview(("first", 0), ({"channel": 0}, b"1234"))
+    main._put_cached_preview(("second", 0), ({"channel": 1}, b"5678"))
+
+    assert main._get_cached_preview(("first", 0)) is None
+    assert main._get_cached_preview(("second", 0)) == ({"channel": 1}, b"5678")
+    assert main._preview_cache_bytes == 4
+
+    main._put_cached_preview(("too-large", 0), ({"channel": 2}, b"123456"))
+    assert main._get_cached_preview(("too-large", 0)) is None
+    assert main._preview_cache_bytes == 4
