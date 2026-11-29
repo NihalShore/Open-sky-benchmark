@@ -6,9 +6,13 @@ not used for scientific measurements.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from io import BytesIO
-from typing import Any
+from pathlib import Path
+import tempfile
+from typing import Any, Iterator
 from urllib.parse import urlparse
+import zlib
 
 import numpy as np
 import requests
@@ -17,7 +21,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from PIL import Image
 
-from app.services.irsa import normalize_observation, query_sia
+from app.services.irsa import query_sia, validate_sky_query
 
 IRSA_HOST = "irsa.ipac.caltech.edu"
 CUBE_COLLECTION = "spherex_dr1_cube"
@@ -29,6 +33,10 @@ REQUEST_TIMEOUT = (10, 90)
 
 class CubeDataError(RuntimeError):
     """Raised when an archive product is not a valid supported cube."""
+
+
+class CubeUpstreamError(CubeDataError):
+    """Raised when an upstream archive product is untrusted, unreachable, or malformed."""
 
 
 def trusted_cube_url(value: str) -> str:
@@ -48,10 +56,43 @@ def trusted_cube_url(value: str) -> str:
 
 
 MAX_CUBE_SEARCH_RECORDS = 100
+GZIP_MAGIC = b"\x1f\x8b"
+SPECTRAL_CTYPE_PREFIXES = ("WAVE", "FREQ", "ENER", "AWAV", "VRAD", "VOPT", "SPEC", "CHAN")
 
 
-def discover_cube_products(ra_deg: float, dec_deg: float, radius_arcsec: float = 30) -> list[dict[str, Any]]:
-    """Find a bounded set of DR1 All-Sky Cube tiles overlapping an ICRS position."""
+def _value(row: Any, key: str) -> Any:
+    """Read a table field and normalize NumPy/Astropy scalars."""
+    try:
+        value = row[key]
+        if value is None or np.ma.is_masked(value):
+            return None
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace").rstrip("\x00 ")
+        if isinstance(value, float) and not np.isfinite(value):
+            return None
+        return value if isinstance(value, (str, int, float, bool)) else str(value)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
+def _is_fits_cube_row(data_product_type: Any, access_format: Any) -> bool:
+    if isinstance(data_product_type, str) and data_product_type.strip().lower() not in {"", "cube"}:
+        return False
+    if isinstance(access_format, str) and access_format.strip():
+        if "fits" not in access_format.strip().lower():
+            return False
+    return True
+
+
+def discover_cube_products(
+    ra_deg: float,
+    dec_deg: float,
+    radius_arcsec: float = 30,
+) -> list[dict[str, Any]]:
+    """Find bounded DR1 All-Sky Cube products, nearest tile first."""
+    position = validate_sky_query(ra_deg, dec_deg, radius_arcsec)
     table = query_sia(
         ra_deg,
         dec_deg,
@@ -59,44 +100,180 @@ def discover_cube_products(ra_deg: float, dec_deg: float, radius_arcsec: float =
         [CUBE_COLLECTION],
         maxrec=MAX_CUBE_SEARCH_RECORDS,
     )
-    products: list[dict[str, Any]] = []
+
+    products: list[tuple[float, dict[str, Any]]] = []
+    candidate_rows = 0
+    untrusted_rows = 0
+
     for row in table:
-        observation = normalize_observation(row)
-        try:
-            access_url = trusted_cube_url(observation["access_url"])
-        except (KeyError, TypeError, ValueError, CubeDataError):
+        product_type = _value(row, "dataproduct_type")
+        access_format = _value(row, "access_format")
+        if not _is_fits_cube_row(product_type, access_format):
             continue
-        products.append({
-            "observation_id": observation["observation_id"],
-            "collection": observation["collection"],
-            "data_product_type": observation["data_product_type"],
-            "access_format": observation["access_format"],
-            "access_url": access_url,
-            "source_archive": "NASA/IPAC IRSA",
-            "synthetic": False,
-        })
-    return products
+        candidate_rows += 1
+
+        try:
+            access_url = trusted_cube_url(_value(row, "access_url"))
+        except (TypeError, ValueError, CubeDataError):
+            untrusted_rows += 1
+            continue
+
+        row_ra = _value(row, "s_ra")
+        row_dec = _value(row, "s_dec")
+        separation_deg = float("inf")
+        if isinstance(row_ra, (int, float)) and isinstance(row_dec, (int, float)):
+            try:
+                tile_position = SkyCoord(
+                    ra=float(row_ra),
+                    dec=float(row_dec),
+                    unit="deg",
+                    frame="icrs",
+                )
+                separation_deg = float(position.separation(tile_position).deg)
+            except Exception:
+                separation_deg = float("inf")
+
+        products.append((
+            separation_deg,
+            {
+                "observation_id": _value(row, "obs_id"),
+                "collection": _value(row, "obs_collection"),
+                "ra_deg": row_ra,
+                "dec_deg": row_dec,
+                "data_product_type": product_type,
+                "access_format": access_format,
+                "access_url": access_url,
+                "source_archive": "NASA/IPAC IRSA",
+                "synthetic": False,
+            },
+        ))
+
+    if candidate_rows and untrusted_rows == candidate_rows:
+        raise CubeUpstreamError("Archive returned only untrusted cube URLs")
+
+    products.sort(key=lambda item: item[0])
+    return [product for _, product in products]
 
 
-def _value(row: Any, key: str) -> Any:
+def _stream_response_to_sink(response: requests.Response, sink: Any) -> int:
+    """Copy raw or gzip-compressed FITS data to a sink with strict size bounds."""
+    content_length = response.headers.get("Content-Length")
+    if content_length is not None:
+        try:
+            announced_size = int(content_length)
+        except (TypeError, ValueError) as exc:
+            raise CubeUpstreamError("Archive returned an invalid Content-Length") from exc
+        if announced_size < 0:
+            raise CubeUpstreamError("Archive returned a negative Content-Length")
+        if announced_size > MAX_FITS_BYTES:
+            raise CubeUpstreamError("Cube exceeds the configured download limit")
+
+    raw_total = 0
+    output_total = 0
+    prefix = bytearray()
+    fits_prefix = bytearray()
+    header_checked = False
+    is_gzip: bool | None = None
+    decompressor = None
+
+    def write_checked(data: bytes) -> None:
+        nonlocal output_total, header_checked
+        if not data:
+            return
+        output_total += len(data)
+        if output_total > MAX_FITS_BYTES:
+            raise CubeUpstreamError("Decompressed cube exceeds the configured size limit")
+        if not header_checked:
+            fits_prefix.extend(data)
+            if len(fits_prefix) < 6:
+                return
+            if not bytes(fits_prefix).startswith(b"SIMPLE"):
+                raise CubeUpstreamError("Archive payload is not a FITS file")
+            sink.write(fits_prefix)
+            fits_prefix.clear()
+            header_checked = True
+        else:
+            sink.write(data)
+
+    for chunk in response.iter_content(chunk_size=1024 * 1024):
+        if not chunk:
+            continue
+        raw_total += len(chunk)
+        if raw_total > MAX_FITS_BYTES:
+            raise CubeUpstreamError("Cube exceeds the configured download limit")
+
+        if is_gzip is None:
+            needed = max(0, 2 - len(prefix))
+            prefix.extend(chunk[:needed])
+            if len(prefix) < 2:
+                continue
+            is_gzip = bytes(prefix[:2]) == GZIP_MAGIC
+            if is_gzip:
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                payload = bytes(prefix) + chunk[needed:]
+            else:
+                payload = bytes(prefix) + chunk[needed:]
+                prefix.clear()
+                write_checked(payload)
+                continue
+            prefix.clear()
+        elif is_gzip:
+            payload = chunk
+        else:
+            write_checked(chunk)
+            continue
+
+        assert decompressor is not None
+        decoded = decompressor.decompress(payload, MAX_FITS_BYTES - output_total + 1)
+        write_checked(decoded)
+        if decompressor.unconsumed_tail:
+            raise CubeUpstreamError("Decompressed cube exceeds the configured size limit")
+
+    if is_gzip is None:
+        raise CubeUpstreamError("Archive response is too short to be a FITS file")
+    if is_gzip:
+        assert decompressor is not None
+        tail = decompressor.flush(MAX_FITS_BYTES - output_total + 1)
+        write_checked(tail)
+        if not decompressor.eof:
+            raise CubeUpstreamError("Archive returned a truncated gzip FITS file")
+        if decompressor.unused_data:
+            raise CubeUpstreamError("Archive gzip FITS file contains unexpected trailing data")
+
+    if not header_checked:
+        raise CubeUpstreamError("Archive response is not a complete FITS file")
+    return output_total
+
+
+@contextmanager
+def download_cube_file(url: str) -> Iterator[Path]:
+    """Stream one bounded IRSA FITS product to a temporary file."""
+    safe_url = trusted_cube_url(url)
+    temporary_path: Path | None = None
     try:
-        value = row[key]
-        if np.ma.is_masked(value):
-            return None
-        if isinstance(value, np.generic):
-            value = value.item()
-        if isinstance(value, bytes):
-            return value.decode("utf-8", errors="replace")
-        return value if isinstance(value, (str, int, float, bool)) else str(value)
-    except (KeyError, TypeError, ValueError, IndexError):
-        return None
+        with tempfile.NamedTemporaryFile(suffix=".fits", delete=False) as output:
+            temporary_path = Path(output.name)
+            with requests.get(
+                safe_url,
+                stream=True,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
+                headers={"User-Agent": "SPHEREx-TimeLens/0.3"},
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise CubeUpstreamError("Unexpected redirect from the archive")
+                response.raise_for_status()
+                _stream_response_to_sink(response, output)
+        yield temporary_path
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def download_cube(url: str) -> bytes:
-    """Download one bounded FITS product without following redirects."""
+    """Compatibility helper for small callers; production previews use download_cube_file."""
     safe_url = trusted_cube_url(url)
     output = BytesIO()
-    total = 0
     with requests.get(
         safe_url,
         stream=True,
@@ -104,153 +281,243 @@ def download_cube(url: str) -> bytes:
         allow_redirects=False,
         headers={"User-Agent": "SPHEREx-TimeLens/0.3"},
     ) as response:
-        response.raise_for_status()
         if 300 <= response.status_code < 400:
-            raise CubeDataError("Unexpected redirect from the archive")
-        content_length = response.headers.get("Content-Length")
-        if content_length:
-            try:
-                announced_size = int(content_length)
-            except ValueError as exc:
-                raise CubeDataError("Archive returned an invalid Content-Length") from exc
-            if announced_size > MAX_FITS_BYTES:
-                raise CubeDataError("Cube exceeds the configured download limit")
-        for chunk in response.iter_content(chunk_size=1024 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_FITS_BYTES:
-                raise CubeDataError("Cube exceeds the configured download limit")
-            output.write(chunk)
-    payload = output.getvalue()
-    if not payload.startswith(b"SIMPLE"):
-        raise CubeDataError("Archive response is not a FITS file")
-    return payload
+            raise CubeUpstreamError("Unexpected redirect from the archive")
+        response.raise_for_status()
+        _stream_response_to_sink(response, output)
+    return output.getvalue()
 
 
-def _channel_axis(image: np.ndarray, channel_count: int) -> int:
-    axes = [axis for axis, size in enumerate(image.shape) if size == channel_count]
+def _spectral_axis_index(hdu: fits.hdu.base.ExtensionHDU, channel_count: int) -> int:
+    """Identify the NumPy spectral axis from WCS, then unambiguous FITS metadata."""
+    shape = hdu.shape
+    if not shape or len(shape) != 3:
+        raise CubeUpstreamError(f"Expected a 3-D cube in {hdu.name}, found shape {shape}")
+
+    ndim = len(shape)
+    header = hdu.header
+    try:
+        wcs = WCS(header)
+        spectral_axis = int(wcs.wcs.spec)
+        numpy_axis = ndim - 1 - spectral_axis
+        if spectral_axis >= 0 and 0 <= numpy_axis < ndim and shape[numpy_axis] == channel_count:
+            return numpy_axis
+    except Exception:
+        pass
+
+    header_axes: list[int] = []
+    for fits_axis in range(1, ndim + 1):
+        ctype = str(header.get(f"CTYPE{fits_axis}", "")).strip().upper()
+        if ctype.startswith(SPECTRAL_CTYPE_PREFIXES):
+            numpy_axis = ndim - fits_axis
+            if shape[numpy_axis] == channel_count:
+                header_axes.append(numpy_axis)
+    if len(header_axes) == 1:
+        return header_axes[0]
+
+    axes = [axis for axis, size in enumerate(shape) if size == channel_count]
     if len(axes) != 1:
-        raise CubeDataError(f"Cannot identify spectral axis in IMAGE shape {image.shape}")
+        raise CubeUpstreamError(f"Cannot identify spectral axis in {hdu.name} shape {shape}")
     return axes[0]
 
 
-def _channel_wavelengths(hdu: fits.BinTableHDU) -> list[float | None]:
-    names = list(hdu.columns.names or [])
-    if "WAVELENGTH" not in names:
-        return [None] * len(hdu.data)
-    values = np.asarray(hdu.data["WAVELENGTH"]).reshape(-1)
-    output: list[float | None] = []
+def _extract_channel_slice(hdu: Any, spectral_axis: int, channel_index: int) -> np.ndarray:
+    """Read one channel through Astropy's section interface, not the full cube."""
+    indexer = tuple(
+        channel_index if axis == spectral_axis else slice(None)
+        for axis in range(len(hdu.shape))
+    )
+    return np.asarray(hdu.section[indexer])
+
+
+def _channel_columns_map(hdu: fits.BinTableHDU) -> dict[str, str]:
+    return {name.upper(): name for name in (hdu.columns.names or [])}
+
+
+def _channel_wavelengths(
+    hdu: fits.BinTableHDU,
+    columns: dict[str, str],
+) -> list[float | None]:
+    column = columns.get("WAVELENGTH")
+    if column is None or hdu.data is None:
+        return [None] * (len(hdu.data) if hdu.data is not None else 0)
+    values = np.asarray(hdu.data[column]).reshape(-1)
+    result: list[float | None] = []
     for value in values:
         try:
             number = float(value)
-            output.append(number if np.isfinite(number) else None)
+            result.append(number if np.isfinite(number) else None)
         except (TypeError, ValueError):
-            output.append(None)
-    return output
+            result.append(None)
+    return result
 
 
-def _channel_value(row: Any, key: str) -> float | int | None:
-    """Read a documented scalar from one SPECTRAL_CHANNELS row."""
+def _channel_value(
+    row: Any,
+    columns: dict[str, str],
+    key: str,
+) -> float | int | None:
+    column = columns.get(key.upper())
+    if column is None:
+        return None
     try:
-        value = row[key]
-        if np.ma.is_masked(value):
+        value = row[column]
+        if value is None or np.ma.is_masked(value):
             return None
         number = float(value)
         if not np.isfinite(number):
             return None
-        return int(number) if key in {"DETECTOR", "SUBCHAN"} else number
+        return int(number) if key.upper() in {"DETECTOR", "SUBCHAN"} else number
     except (KeyError, TypeError, ValueError, IndexError):
         return None
 
 
+def _parse_blank_channels(hdus: fits.HDUList) -> tuple[str | None, set[int]]:
+    blank_value = next(
+        (hdu.header.get("BLANKCH") for hdu in hdus if hdu.header.get("BLANKCH") is not None),
+        None,
+    )
+    if blank_value is None:
+        return None, set()
+    normalized = str(blank_value).replace(" ", "").replace("[", "").replace("]", "")
+    parsed: set[int] = set()
+    for token in normalized.split(","):
+        try:
+            parsed.add(int(token))
+        except ValueError:
+            continue
+    return normalized or None, parsed
+
+
+def _header_bool(hdus: fits.HDUList, key: str) -> bool | None:
+    for hdu in hdus:
+        value = hdu.header.get(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().upper()
+            if normalized in {"T", "TRUE", "YES", "1"}:
+                return True
+            if normalized in {"F", "FALSE", "NO", "0"}:
+                return False
+    return None
+
+
+def _header_str(hdus: fits.HDUList, keys: tuple[str, ...]) -> str | None:
+    for hdu in hdus:
+        for key in keys:
+            value = hdu.header.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
 def inspect_cube(
-    payload: bytes,
+    payload: bytes | str | Path,
     channel_index: int,
     *,
     ra_deg: float | None = None,
     dec_deg: float | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Validate a DR1 cube and return metadata plus a coverage-masked image plane."""
+    """Inspect one DR1 channel without materializing IMAGE, NHITS, or FLAGS cubes."""
     if (ra_deg is None) != (dec_deg is None):
         raise CubeDataError("ra_deg and dec_deg must be supplied together")
-    if channel_index < 0:
-        raise CubeDataError("channel_index must be non-negative")
+    if isinstance(channel_index, bool) or not isinstance(channel_index, int) or channel_index < 0:
+        raise CubeDataError("channel_index must be a non-negative integer")
 
-    with fits.open(BytesIO(payload), memmap=False) as hdus:
-        by_name = {hdu.name.upper(): hdu for hdu in hdus}
+    source: Any = payload if isinstance(payload, (str, Path)) else BytesIO(payload)
+    try:
+        hdus_context = fits.open(source, memmap=False)
+    except Exception as exc:
+        raise CubeUpstreamError(f"Could not open FITS payload: {exc}") from exc
+
+    with hdus_context as hdus:
+        by_name = {hdu.name.upper(): hdu for hdu in hdus if hdu.name}
         required = {"IMAGE", "NHITS", "FLAGS", "SPECTRAL_CHANNELS"}
         missing = required - set(by_name)
         if missing:
-            raise CubeDataError(f"Cube is missing required extensions: {', '.join(sorted(missing))}")
+            raise CubeUpstreamError(
+                f"Cube is missing required extensions: {', '.join(sorted(missing))}"
+            )
 
-        image = np.asarray(by_name["IMAGE"].data)
-        nhits = np.asarray(by_name["NHITS"].data)
-        flags = np.asarray(by_name["FLAGS"].data)
+        image_hdu = by_name["IMAGE"]
+        nhits_hdu = by_name["NHITS"]
+        flags_hdu = by_name["FLAGS"]
         channels_hdu = by_name["SPECTRAL_CHANNELS"]
-        wavelengths = _channel_wavelengths(channels_hdu)
+        if channels_hdu.data is None:
+            raise CubeUpstreamError("SPECTRAL_CHANNELS table is empty")
+
+        columns = _channel_columns_map(channels_hdu)
+        wavelengths = _channel_wavelengths(channels_hdu, columns)
         channel_count = len(wavelengths)
         if channel_count != 102:
-            raise CubeDataError(f"Expected 102 spectral-channel records, found {channel_count}")
+            raise CubeUpstreamError(f"Expected 102 spectral-channel records, found {channel_count}")
         if channel_index >= channel_count:
             raise CubeDataError(f"channel_index must be between 0 and {channel_count - 1}")
 
-        axis = _channel_axis(image, channel_count)
-        image_cube = np.moveaxis(image, axis, 0)
-        hits_cube = np.moveaxis(nhits, axis, 0)
-        flags_cube = np.moveaxis(flags, axis, 0)
-        if image_cube.shape != hits_cube.shape or image_cube.shape != flags_cube.shape:
-            raise CubeDataError("IMAGE, NHITS, and FLAGS shapes do not match")
-
-        blank_value = next(
-            (hdu.header.get("BLANKCH") for hdu in hdus if hdu.header.get("BLANKCH") is not None),
-            "",
-        )
-        blank_channels = str(blank_value).replace(" ", "")
-        blank_values = {part for part in blank_channels.replace("[", "").replace("]", "").split(",") if part}
-        if str(channel_index + 1) in blank_values:
+        if image_hdu.shape != nhits_hdu.shape or image_hdu.shape != flags_hdu.shape:
+            raise CubeUpstreamError("IMAGE, NHITS, and FLAGS shapes do not match")
+        spectral_axis = _spectral_axis_index(image_hdu, channel_count)
+        blank_header, blank_channels = _parse_blank_channels(hdus)
+        if channel_index + 1 in blank_channels:
             raise CubeDataError("The requested channel is marked blank by the FITS header")
 
-        plane = image_cube[channel_index].astype(np.float32, copy=True)
-        coverage = (hits_cube[channel_index] > 0) & np.isfinite(plane)
+        try:
+            plane = _extract_channel_slice(image_hdu, spectral_axis, channel_index).astype(
+                np.float32, copy=True
+            )
+            hits_slice = _extract_channel_slice(nhits_hdu, spectral_axis, channel_index)
+            flags_slice = _extract_channel_slice(flags_hdu, spectral_axis, channel_index)
+        except Exception as exc:
+            if isinstance(exc, CubeDataError):
+                raise
+            raise CubeUpstreamError(f"Could not read selected cube channel: {exc}") from exc
+
+        coverage = (hits_slice > 0) & np.isfinite(plane)
         plane[~coverage] = np.nan
-        valid = plane[np.isfinite(plane)]
-        metadata = {
+        valid = plane[coverage]
+        flags_nonzero = int(np.count_nonzero(flags_slice[coverage])) if np.any(coverage) else 0
+
+        metadata: dict[str, Any] = {
             "channel_index": channel_index,
             "channel_number": channel_index + 1,
             "wavelength_um": wavelengths[channel_index],
-            "wavelength_min_um": _channel_value(channels_hdu.data[channel_index], "WL_MIN"),
-            "wavelength_max_um": _channel_value(channels_hdu.data[channel_index], "WL_MAX"),
-            "bandwidth_um": _channel_value(channels_hdu.data[channel_index], "BANDWIDTH"),
-            "resolving_power": _channel_value(channels_hdu.data[channel_index], "R"),
-            "detector": _channel_value(channels_hdu.data[channel_index], "DETECTOR"),
-            "subchannel": _channel_value(channels_hdu.data[channel_index], "SUBCHAN"),
+            "wavelength_min_um": _channel_value(channels_hdu.data[channel_index], columns, "WL_MIN"),
+            "wavelength_max_um": _channel_value(channels_hdu.data[channel_index], columns, "WL_MAX"),
+            "bandwidth_um": _channel_value(channels_hdu.data[channel_index], columns, "BANDWIDTH"),
+            "resolving_power": _channel_value(channels_hdu.data[channel_index], columns, "R"),
+            "detector": _channel_value(channels_hdu.data[channel_index], columns, "DETECTOR"),
+            "subchannel": _channel_value(channels_hdu.data[channel_index], columns, "SUBCHAN"),
             "image_shape": list(plane.shape),
             "valid_pixel_count": int(valid.size),
-            "coverage_fraction": float(valid.size / plane.size),
-            "units": str(by_name["IMAGE"].header.get("BUNIT", "MJy/sr")),
+            "coverage_fraction": float(valid.size / plane.size) if plane.size else 0.0,
+            "units": str(image_hdu.header.get("BUNIT", "unknown")).strip() or "unknown",
             "flags_extension_present": True,
-            "flags_nonzero_pixel_count": int(np.count_nonzero(flags_cube[channel_index])),
-            "zodiacal_light_subtracted": True,
-            "blank_channels_header": blank_channels or None,
+            "flags_nonzero_pixel_count": flags_nonzero,
+            "flags_total_nonzero_pixel_count": int(np.count_nonzero(flags_slice)),
+            "zodiacal_light_subtracted": _header_bool(hdus, "ZODISUB"),
+            "blank_channels_header": blank_header,
             "source_archive": "NASA/IPAC IRSA",
             "data_product": "SPHEREx DR1 All-Sky Cube",
-            "dataset_doi": "10.26131/IRSA679",
+            "dataset_doi": _header_str(hdus, ("DOI", "REFERENC")) or "10.26131/IRSA679",
+            "observation_id": _header_str(hdus, ("OBS_ID", "TILE_ID", "OBJECT")),
             "synthetic": False,
         }
+
         metadata["query_pixel"] = None
         metadata["query_pixel_status"] = "not_requested"
         if ra_deg is not None and dec_deg is not None:
             try:
-                celestial_wcs = WCS(by_name["IMAGE"].header, fobj=hdus).celestial
+                celestial_wcs = WCS(image_hdu.header, fobj=hdus).celestial
+                if not celestial_wcs.has_celestial:
+                    raise ValueError("IMAGE HDU does not contain celestial WCS axes")
                 query_position = SkyCoord(ra=ra_deg, dec=dec_deg, unit="deg", frame="icrs")
                 pixel_x, pixel_y = celestial_wcs.world_to_pixel(query_position)
                 if np.isfinite(pixel_x) and np.isfinite(pixel_y):
                     if 0 <= pixel_x < plane.shape[1] and 0 <= pixel_y < plane.shape[0]:
-                        metadata["query_pixel"] = {
-                            "x": float(pixel_x),
-                            "y": float(pixel_y),
-                        }
+                        metadata["query_pixel"] = {"x": float(pixel_x), "y": float(pixel_y)}
                         metadata["query_pixel_status"] = "available"
                     else:
                         metadata["query_pixel_status"] = "outside_image"
