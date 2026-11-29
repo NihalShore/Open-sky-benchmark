@@ -75,13 +75,23 @@ def validate_product(product: dict, channel_index: int, query_ra: float, query_d
 
         # Pick a finite pixel whose value differs from the vertically mirrored row.
         # The preview must preserve the FITS (x, y) raster order.
-        chosen = None
-        for y, x in np.argwhere(np.isfinite(plane)):
-            if abs(float(plane[y, x]) - float(plane[-1 - y, x])) > 1e-10:
-                chosen = (int(y), int(x))
-                break
-        if chosen is None:
-            raise AssertionError("Could not find an orientation-sensitive finite pixel")
+        height, width = plane.shape
+        rows, columns = np.indices(plane.shape)
+        interior = (
+            np.isfinite(plane)
+            & (rows >= 16)
+            & (rows < height - 16)
+            & (columns >= 16)
+            & (columns < width - 16)
+            & np.isfinite(plane[::-1, :])
+        )
+        contrast = np.where(interior, np.abs(plane - plane[::-1, :]), -np.inf)
+        if not np.any(interior):
+            raise AssertionError("No finite interior pixels are available for WCS testing")
+        y, x = np.unravel_index(int(np.argmax(contrast)), plane.shape)
+        if not np.isfinite(contrast[y, x]) or contrast[y, x] <= 1e-10:
+            raise AssertionError("Could not find an orientation-sensitive interior pixel")
+        chosen = (int(y), int(x))
 
         y, x = chosen
         sky = celestial.pixel_to_world(x, y)
@@ -94,7 +104,15 @@ def validate_product(product: dict, channel_index: int, query_ra: float, query_d
             dec_deg=check_dec,
         )
         if coordinate_metadata["query_pixel_status"] != "available":
-            raise AssertionError("WCS query coordinate did not map back into the image")
+            raise AssertionError(
+                "WCS query coordinate did not map back into the image: "
+                + json.dumps({
+                    "status": coordinate_metadata["query_pixel_status"],
+                    "unbounded_pixel": coordinate_metadata.get("query_pixel_unbounded"),
+                    "error": coordinate_metadata.get("query_pixel_error"),
+                    "image_shape": plane.shape,
+                }, sort_keys=True)
+            )
         if not np.isclose(coordinate_metadata["query_pixel"]["x"], x, atol=1e-5):
             raise AssertionError("WCS round-trip returned the wrong PNG x pixel")
         if not np.isclose(coordinate_metadata["query_pixel"]["y"], y, atol=1e-5):
