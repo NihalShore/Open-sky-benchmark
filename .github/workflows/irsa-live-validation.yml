@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "backend/scripts/validate_live_cube.py"
+      - "backend/app/services/spherex_cube.py"
       - ".github/workflows/irsa-live-validation.yml"
   workflow_dispatch:
 
