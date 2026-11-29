@@ -215,3 +215,17 @@ def test_download_mef_cutout_file_streams_and_cleans_up(monkeypatch):
         cal = calibrate_mef(path, 127.6, -39.1)
         assert cal["zodi_subtracted"] is True
     assert not path.exists()
+
+
+
+def test_stream_rejects_oversized_content_length_before_reading(monkeypatch):
+    monkeypatch.setattr(spherex_mef, "MAX_MEF_BYTES", 10)
+
+    class FakeResponse:
+        headers = {"Content-Length": "11"}
+
+        def iter_content(self, chunk_size):
+            raise AssertionError("The response body must not be read")
+
+    with pytest.raises(MefUpstreamError, match="download limit"):
+        spherex_mef._stream_mef_response(FakeResponse(), BytesIO())
