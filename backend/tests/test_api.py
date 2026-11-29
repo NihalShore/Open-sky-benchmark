@@ -368,3 +368,21 @@ def test_preview_cache_enforces_total_memory_budget(monkeypatch):
     main._put_cached_preview(too_large, ({"channel": 2}, b"123456"))
     assert main._get_cached_preview(too_large) is None
     assert main._preview_cache_bytes == 4
+
+
+def test_cube_search_resolves_documented_norder5_hips_fits_url():
+    response = client.get(
+        "/api/v1/cube/search",
+        params={"ra_deg": 60.8109955, "dec_deg": 51.3404038, "radius_arcsec": 30},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["result_count"] == 1
+    product = payload["products"][0]
+    assert product["tile_id"] == 445
+    assert product["access_url"] == (
+        "https://irsa.ipac.caltech.edu/ibe/data/spherex/dr1/"
+        "hips5_cube/hips_20261026/Norder5/Dir0/Npix445_cube.fits"
+    )
+    assert product["synthetic"] is False
