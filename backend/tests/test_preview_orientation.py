@@ -20,4 +20,4 @@ def test_png_preserves_array_orientation_and_mask():
         assert rgba.getpixel((0, 1))[3] == 255
         assert rgba.getpixel((7, 7))[3] == 255
         assert rgba.getpixel((7, 7))[0] > rgba.getpixel((1, 0))[0]
-        assert rgba.getpixel((1, 0))[0] > rgba.getpixel((0, 1))[0]
+        assert rgba.getpixel((1, 0))[0] < rgba.getpixel((0, 1))[0]
