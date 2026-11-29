@@ -519,15 +519,27 @@ def inspect_cube(
                 query_position = SkyCoord(ra=ra_deg, dec=dec_deg, unit="deg", frame="icrs")
                 pixel_x, pixel_y = celestial_wcs.world_to_pixel(query_position)
                 if np.isfinite(pixel_x) and np.isfinite(pixel_y):
-                    if 0 <= pixel_x < plane.shape[1] and 0 <= pixel_y < plane.shape[0]:
-                        metadata["query_pixel"] = {"x": float(pixel_x), "y": float(pixel_y)}
+                    metadata["query_pixel_unbounded"] = {
+                        "x": float(pixel_x),
+                        "y": float(pixel_y),
+                    }
+                    edge_tolerance = 1e-4
+                    if (
+                        -edge_tolerance <= pixel_x <= plane.shape[1] - 1 + edge_tolerance
+                        and -edge_tolerance <= pixel_y <= plane.shape[0] - 1 + edge_tolerance
+                    ):
+                        metadata["query_pixel"] = {
+                            "x": float(np.clip(pixel_x, 0, plane.shape[1] - 1)),
+                            "y": float(np.clip(pixel_y, 0, plane.shape[0] - 1)),
+                        }
                         metadata["query_pixel_status"] = "available"
                     else:
                         metadata["query_pixel_status"] = "outside_image"
                 else:
                     metadata["query_pixel_status"] = "unavailable"
-            except Exception:
+            except Exception as exc:
                 metadata["query_pixel_status"] = "unavailable"
+                metadata["query_pixel_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
 
         if valid.size:
             metadata["value_percentiles"] = {
